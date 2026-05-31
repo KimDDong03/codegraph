@@ -595,6 +595,9 @@ is written):
 | Svelte | `.svelte` | Full support (script extraction, Svelte 5 runes, SvelteKit routes) |
 | Vue | `.vue` | Full support (script + script-setup extraction, Nuxt page/API/middleware routes) |
 | Liquid | `.liquid` | Full support |
+| QML | `.qml` | Lightweight support (components, ids, properties, signals, functions, handlers, imports) |
+| PowerShell | `.ps1`, `.psm1`, `.psd1` | Lightweight support (functions, classes, enums, variables, module/dot-source imports) |
+| Protocol Buffers | `.proto` | Lightweight support (packages, imports, messages, enums, services, RPC methods) |
 | Pascal / Delphi | `.pas`, `.dpr`, `.dpk`, `.lpr` | Full support (classes, records, interfaces, enums, DFM/FMX form files) |
 | Lua | `.lua` | Full support (functions, methods with receivers, local variables, `require` imports, call edges) |
 | Luau | `.luau` | Full support (everything in Lua, plus `type`/`export type` aliases, typed signatures, and Roblox instance-path `require`) |

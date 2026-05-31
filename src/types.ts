@@ -92,6 +92,9 @@ export const LANGUAGES = [
   'twig',
   'xml',
   'properties',
+  'qml',
+  'powershell',
+  'protobuf',
   'unknown',
 ] as const;
 
