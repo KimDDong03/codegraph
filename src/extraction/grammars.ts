@@ -10,7 +10,7 @@ import * as path from 'path';
 import { Parser, Language as WasmLanguage } from 'web-tree-sitter';
 import { Language } from '../types';
 
-export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'liquid' | 'yaml' | 'twig' | 'xml' | 'properties' | 'qml' | 'powershell' | 'protobuf' | 'unknown'>;
+export type GrammarLanguage = Exclude<Language, 'svelte' | 'vue' | 'liquid' | 'yaml' | 'twig' | 'xml' | 'properties' | 'markdown' | 'qml' | 'powershell' | 'protobuf' | 'unknown'>;
 
 /**
  * WASM filename map — maps each language to its .wasm grammar file
@@ -102,6 +102,10 @@ export const EXTENSION_MAP: Record<string, Language> = {
   // shape as the `.yml` variants — the YAML/properties extractor emits one node
   // per leaf key, and the Spring resolver links `@Value("${k}")` references.
   '.properties': 'properties',
+  // Markdown docs are indexed at the file/text-search level. They intentionally
+  // emit no symbols, but file chunk FTS can answer exact doc/workflow searches.
+  '.md': 'markdown',
+  '.mdx': 'markdown',
   '.qml': 'qml',
   '.ps1': 'powershell',
   '.psm1': 'powershell',
@@ -281,6 +285,7 @@ export function isLanguageSupported(language: Language): boolean {
   if (language === 'twig') return true; // file-level tracking only
   if (language === 'xml') return true; // MyBatis mapper extractor
   if (language === 'properties') return true; // Spring config keys
+  if (language === 'markdown') return true; // file/text-search tracking only
   if (language === 'qml') return true; // lightweight regex extractor
   if (language === 'powershell') return true; // lightweight regex extractor
   if (language === 'protobuf') return true; // lightweight regex extractor
@@ -294,7 +299,7 @@ export function isLanguageSupported(language: Language): boolean {
 export function isGrammarLoaded(language: Language): boolean {
   if (language === 'svelte' || language === 'vue' || language === 'liquid') return true;
   if (language === 'yaml' || language === 'twig') return true; // no WASM grammar needed
-  if (language === 'xml' || language === 'properties') return true; // no WASM grammar needed
+  if (language === 'xml' || language === 'properties' || language === 'markdown') return true; // no WASM grammar needed
   if (language === 'qml' || language === 'powershell' || language === 'protobuf') return true; // custom extractors
   return languageCache.has(language);
 }
@@ -309,7 +314,7 @@ export function isGrammarLoaded(language: Language): boolean {
  * indexed rather than skipped, so it must stay in sync with that branch.
  */
 export function isFileLevelOnlyLanguage(language: Language): boolean {
-  return language === 'yaml' || language === 'twig' || language === 'properties';
+  return language === 'yaml' || language === 'twig' || language === 'properties' || language === 'markdown';
 }
 
 /**
@@ -321,6 +326,7 @@ export function getSupportedLanguages(): Language[] {
     'svelte',
     'vue',
     'liquid',
+    'markdown',
     'qml',
     'powershell',
     'protobuf',
@@ -399,6 +405,7 @@ export function getLanguageDisplayName(language: Language): string {
     twig: 'Twig',
     xml: 'XML',
     properties: 'Java properties',
+    markdown: 'Markdown',
     qml: 'QML',
     powershell: 'PowerShell',
     protobuf: 'Protocol Buffers',

@@ -16,6 +16,8 @@ import {
   GraphStats,
   SearchOptions,
   SearchResult,
+  TextSearchOptions,
+  TextSearchResult,
 } from '../types';
 import { safeJsonParse } from '../utils';
 import { kindBonus, nameMatchBonus, scorePathRelevance } from '../search/query-utils';
@@ -48,6 +50,10 @@ function isLowValueFile(filePath: string): boolean {
 }
 
 const SQLITE_PARAM_CHUNK_SIZE = 500;
+const FILE_CHUNK_LINE_COUNT = 80;
+const FILE_CHUNK_OVERLAP_LINES = 10;
+const MAX_SNIPPET_LINE_LENGTH = 240;
+const MAX_SNIPPET_LINES = 24;
 
 /**
  * Database row types (snake_case from SQLite)
@@ -95,6 +101,16 @@ interface FileRow {
   indexed_at: number;
   node_count: number;
   errors: string | null;
+}
+
+interface FileChunkRow {
+  id: number;
+  path: string;
+  language: string;
+  start_line: number;
+  end_line: number;
+  text: string;
+  updated_at: number;
 }
 
 interface UnresolvedRefRow {
@@ -196,6 +212,8 @@ export class QueryBuilder {
     insertFile?: SqliteStatement;
     updateFile?: SqliteStatement;
     deleteFile?: SqliteStatement;
+    insertFileChunk?: SqliteStatement;
+    deleteFileChunksByPath?: SqliteStatement;
     getFileByPath?: SqliteStatement;
     getAllFiles?: SqliteStatement;
     insertUnresolved?: SqliteStatement;
@@ -215,6 +233,126 @@ export class QueryBuilder {
 
   constructor(db: SqliteDatabase) {
     this.db = db;
+  }
+
+  private buildFtsQuery(query: string): string {
+    const terms = new Set<string>();
+    const raw = query.trim();
+    if (!raw) return '';
+
+    // Preserve code-shaped atoms (`AI_CCTV_FOO`, `start-full-stack.ps1`,
+    // `foo.bar/Baz`) while also splitting prose into searchable terms.
+    const matches = raw.match(/[A-Za-z0-9_.$:/-]+/g) ?? [];
+    for (const match of matches) {
+      const cleaned = match.trim();
+      if (cleaned.length < 2) continue;
+      if (/^(AND|OR|NOT|NEAR)$/i.test(cleaned)) continue;
+      terms.add(cleaned);
+    }
+
+    // If the whole query is one code-shaped token, keep it as an exact prefix
+    // candidate even when punctuation splitting above produced smaller pieces.
+    if (/^[A-Za-z0-9_.$:/-]{2,}$/.test(raw)) {
+      terms.add(raw);
+    }
+
+    return [...terms]
+      .slice(0, 16)
+      .map((term) => `"${term.replace(/"/g, '""')}"*`)
+      .join(' OR ');
+  }
+
+  private queryTerms(query: string): string[] {
+    const raw = query.trim();
+    const terms = new Set<string>();
+    if (raw.length >= 2) terms.add(raw);
+    for (const match of raw.match(/[A-Za-z0-9_.$:/-]+/g) ?? []) {
+      if (match.length >= 2) terms.add(match);
+    }
+    return [...terms].slice(0, 16);
+  }
+
+  private buildFileChunks(
+    filePath: string,
+    language: Language,
+    content: string,
+    updatedAt: number
+  ): Array<{ path: string; language: Language; startLine: number; endLine: number; text: string; updatedAt: number }> {
+    const lines = content.replace(/\r\n/g, '\n').replace(/\r/g, '\n').split('\n');
+    if (lines.length === 0) {
+      return [{
+        path: filePath,
+        language,
+        startLine: 1,
+        endLine: 1,
+        text: '',
+        updatedAt,
+      }];
+    }
+
+    const chunks: Array<{ path: string; language: Language; startLine: number; endLine: number; text: string; updatedAt: number }> = [];
+    const step = Math.max(1, FILE_CHUNK_LINE_COUNT - FILE_CHUNK_OVERLAP_LINES);
+    for (let start = 0; start < lines.length; start += step) {
+      const end = Math.min(lines.length, start + FILE_CHUNK_LINE_COUNT);
+      const text = lines.slice(start, end).join('\n');
+      chunks.push({
+        path: filePath,
+        language,
+        startLine: start + 1,
+        endLine: end,
+        text,
+        updatedAt,
+      });
+      if (end >= lines.length) break;
+    }
+    return chunks;
+  }
+
+  private buildTextSnippet(
+    row: FileChunkRow,
+    query: string,
+    contextLines: number,
+    caseSensitive: boolean
+  ): { snippet: string; matchLines: number[] } {
+    const lines = row.text.split('\n');
+    const terms = this.queryTerms(query);
+    const normalizedTerms = caseSensitive ? terms : terms.map((term) => term.toLowerCase());
+    const matchIndexes: number[] = [];
+
+    for (let i = 0; i < lines.length; i++) {
+      const haystack = caseSensitive ? lines[i]! : lines[i]!.toLowerCase();
+      if (normalizedTerms.some((term) => haystack.includes(term))) {
+        matchIndexes.push(i);
+      }
+    }
+
+    const selected = new Set<number>();
+    const clusterSeeds = matchIndexes.length > 0 ? matchIndexes.slice(0, 4) : [0];
+    for (const idx of clusterSeeds) {
+      const start = Math.max(0, idx - contextLines);
+      const end = Math.min(lines.length - 1, idx + contextLines);
+      for (let i = start; i <= end; i++) selected.add(i);
+      if (selected.size >= MAX_SNIPPET_LINES) break;
+    }
+
+    const selectedIndexes = [...selected].sort((a, b) => a - b).slice(0, MAX_SNIPPET_LINES);
+    const out: string[] = [];
+    let previous = -1;
+    for (const idx of selectedIndexes) {
+      if (previous >= 0 && idx > previous + 1) out.push('...');
+      const absoluteLine = row.start_line + idx;
+      const rawLine = lines[idx] ?? '';
+      const line = rawLine.length > MAX_SNIPPET_LINE_LENGTH
+        ? `${rawLine.slice(0, MAX_SNIPPET_LINE_LENGTH)}...`
+        : rawLine;
+      out.push(`${absoluteLine}: ${line}`);
+      previous = idx;
+    }
+
+    return {
+      snippet: out.join('\n'),
+      matchLines: matchIndexes.map((idx) => row.start_line + idx),
+    };
   }
 
   // ===========================================================================
@@ -1340,6 +1478,177 @@ export class QueryBuilder {
   // ===========================================================================
 
   /**
+   * Insert compact full-text chunks for a tracked file.
+   *
+   * These chunks are intentionally separate from symbol nodes: they support
+   * rg-like exact searches over source/docs/config while graph queries stay
+   * focused on semantic code structure.
+   */
+  upsertFileChunks(filePath: string, language: Language, content: string): void {
+    const updatedAt = Date.now();
+    const chunks = this.buildFileChunks(filePath, language, content, updatedAt);
+
+    this.db.transaction(() => {
+      this.deleteFileChunksByPath(filePath);
+
+      if (!this.stmts.insertFileChunk) {
+        this.stmts.insertFileChunk = this.db.prepare(`
+          INSERT INTO file_chunks (path, language, start_line, end_line, text, updated_at)
+          VALUES (@path, @language, @startLine, @endLine, @text, @updatedAt)
+        `);
+      }
+
+      for (const chunk of chunks) {
+        this.stmts.insertFileChunk.run(chunk);
+      }
+    })();
+  }
+
+  /**
+   * Delete all full-text chunks for a file.
+   */
+  deleteFileChunksByPath(filePath: string): void {
+    if (!this.stmts.deleteFileChunksByPath) {
+      this.stmts.deleteFileChunksByPath = this.db.prepare('DELETE FROM file_chunks WHERE path = ?');
+    }
+    this.stmts.deleteFileChunksByPath.run(filePath);
+  }
+
+  /**
+   * Search indexed file content and return compact snippets.
+   */
+  searchText(query: string, options: TextSearchOptions = {}): TextSearchResult[] {
+    const parsed = parseQuery(query);
+    const text = parsed.text || query;
+    const trimmed = text.trim();
+    if (trimmed.length === 0) return [];
+
+    const limit = Math.max(1, Math.min(options.limit ?? 10, 100));
+    const contextLines = Math.max(0, Math.min(options.contextLines ?? 2, 8));
+    const languages = options.languages && options.languages.length > 0
+      ? options.languages
+      : parsed.languages;
+    const pathFilters = [
+      ...(options.pathFilters ?? []),
+      ...parsed.pathFilters,
+    ];
+
+    const rowsById = new Map<number, FileChunkRow & { score: number }>();
+    const addRows = (rows: Array<FileChunkRow & { score: number }>, scoreBoost = 0) => {
+      for (const row of rows) {
+        const existing = rowsById.get(row.id);
+        const score = Math.abs(row.score) + scoreBoost;
+        if (!existing || score > existing.score) {
+          rowsById.set(row.id, { ...row, score });
+        }
+      }
+    };
+
+    const filterSql = (alias: string, params: (string | number)[]) => {
+      let sql = '';
+      if (languages.length > 0) {
+        sql += ` AND ${alias}.language IN (${languages.map(() => '?').join(',')})`;
+        params.push(...languages);
+      }
+      if (pathFilters.length > 0) {
+        sql += ` AND (${pathFilters.map(() => `lower(${alias}.path) LIKE ?`).join(' OR ')})`;
+        params.push(...pathFilters.map((p) => `%${p.toLowerCase()}%`));
+      }
+      return sql;
+    };
+
+    const ftsQuery = this.buildFtsQuery(trimmed);
+    if (ftsQuery) {
+      const params: (string | number)[] = [ftsQuery];
+      let sql = `
+        SELECT fc.*, bm25(file_chunks_fts, 6, 1, 3) as score
+        FROM file_chunks_fts
+        JOIN file_chunks fc ON file_chunks_fts.rowid = fc.id
+        WHERE file_chunks_fts MATCH ?
+      `;
+      sql += filterSql('fc', params);
+      sql += ' ORDER BY score LIMIT ?';
+      params.push(limit * 8);
+
+      try {
+        const rows = this.db.prepare(sql).all(...params) as Array<FileChunkRow & { score: number }>;
+        addRows(rows);
+      } catch {
+        // Malformed tokenizer edge case — LIKE fallback below still handles it.
+      }
+    }
+
+    // Exact substring fallback/booster. This is what makes the tool viable as a
+    // compact rg replacement for flags, env vars, comments, and prose phrases.
+    if (trimmed.length >= 2 && trimmed.length <= 256) {
+      const like = `%${trimmed}%`;
+      const params: (string | number)[] = [like, like, like, like];
+      let sql = `
+        SELECT *,
+          CASE
+            WHEN text LIKE ? THEN 20.0
+            WHEN path LIKE ? THEN 12.0
+            ELSE 1.0
+          END as score
+        FROM file_chunks
+        WHERE (text LIKE ? OR path LIKE ?)
+      `;
+      sql += filterSql('file_chunks', params);
+      sql += ' ORDER BY score DESC, length(text) ASC LIMIT ?';
+      params.push(limit * 4);
+      const rows = this.db.prepare(sql).all(...params) as Array<FileChunkRow & { score: number }>;
+      addRows(rows, 10);
+    }
+
+    const caseSensitive = options.caseSensitive === true;
+    const caseNeedles = caseSensitive ? this.queryTerms(trimmed) : [];
+    const candidateRows = [...rowsById.values()].filter((row) => {
+      if (!caseSensitive) return true;
+      return caseNeedles.some((term) => row.text.includes(term) || row.path.includes(term));
+    });
+
+    const exactNeedle = caseSensitive ? trimmed : trimmed.toLowerCase();
+    const scored = candidateRows.map((row) => {
+      const comparableText = caseSensitive ? row.text : row.text.toLowerCase();
+      const comparablePath = caseSensitive ? row.path : row.path.toLowerCase();
+      let score = row.score;
+      if (comparableText.includes(exactNeedle)) score += 40;
+      if (comparablePath.includes(exactNeedle)) score += 25;
+      score += scorePathRelevance(row.path, trimmed);
+      return { ...row, score };
+    });
+
+    scored.sort((a, b) => b.score - a.score);
+
+    const results: TextSearchResult[] = [];
+    const seen = new Set<string>();
+    for (const row of scored) {
+      const { snippet, matchLines } = this.buildTextSnippet(
+        row,
+        trimmed,
+        contextLines,
+        caseSensitive
+      );
+      const primaryLine = matchLines[0] ?? row.start_line;
+      const key = `${row.path}:${primaryLine}`;
+      if (seen.has(key)) continue;
+      seen.add(key);
+      results.push({
+        filePath: row.path,
+        language: row.language as Language,
+        startLine: row.start_line,
+        endLine: row.end_line,
+        snippet,
+        matchLines,
+        score: row.score,
+      });
+      if (results.length >= limit) break;
+    }
+
+    return results;
+  }
+
+  /**
    * Insert or update a file record
    */
   upsertFile(file: FileRecord): void {
@@ -1375,6 +1684,7 @@ export class QueryBuilder {
    */
   deleteFile(filePath: string): void {
     this.db.transaction(() => {
+      this.deleteFileChunksByPath(filePath);
       this.deleteNodesByFile(filePath);
       if (!this.stmts.deleteFile) {
         this.stmts.deleteFile = this.db.prepare('DELETE FROM files WHERE path = ?');
@@ -1729,6 +2039,7 @@ export class QueryBuilder {
       this.db.exec('DELETE FROM unresolved_refs');
       this.db.exec('DELETE FROM edges');
       this.db.exec('DELETE FROM nodes');
+      this.db.exec('DELETE FROM file_chunks');
       this.db.exec('DELETE FROM files');
     })();
   }

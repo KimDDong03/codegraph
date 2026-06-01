@@ -12,7 +12,7 @@ import {
   type WorktreeIndexMismatch,
 } from '../sync/worktree';
 import type { PendingFile } from '../sync';
-import type { Node, Edge, SearchResult, Subgraph, TaskContext, NodeKind } from '../types';
+import type { Node, Edge, SearchResult, TextSearchResult, Subgraph, TaskContext, NodeKind, Language } from '../types';
 import { createHash } from 'crypto';
 import {
   constants as fsConstants,
@@ -410,7 +410,7 @@ const projectPathProperty: PropertySchema = {
 export const tools: ToolDefinition[] = [
   {
     name: 'codegraph_search',
-    description: 'Quick symbol search by name. Returns locations only (no code). Use codegraph_context instead for comprehensive task context.',
+    description: 'Quick symbol search by name. Returns locations only (no code). If no symbol matches, falls back to compact indexed text snippets. Use codegraph_context instead for comprehensive task context.',
     inputSchema: {
       type: 'object',
       properties: {
@@ -427,6 +427,39 @@ export const tools: ToolDefinition[] = [
           type: 'number',
           description: 'Maximum results (default: 10)',
           default: 10,
+        },
+        projectPath: projectPathProperty,
+      },
+      required: ['query'],
+    },
+  },
+  {
+    name: 'codegraph_text_search',
+    description: 'Compact rg-like search over indexed file text. Use for exact strings, flags, env vars, config keys, comments, docs, and script options before falling back to shell grep/rg. Returns small line-numbered snippets, not whole files.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        query: {
+          type: 'string',
+          description: 'Text to search for (e.g., "PreparationOnly", "AI_CCTV_FOO", "start-full-stack", "TODO")',
+        },
+        limit: {
+          type: 'number',
+          description: 'Maximum results (default: 10)',
+          default: 10,
+        },
+        language: {
+          type: 'string',
+          description: 'Optional language filter (e.g., markdown, powershell, qml, protobuf, go, cpp)',
+        },
+        path: {
+          type: 'string',
+          description: 'Optional file path substring filter',
+        },
+        contextLines: {
+          type: 'number',
+          description: 'Surrounding lines around each match (default: 2)',
+          default: 2,
         },
         projectPath: projectPathProperty,
       },
@@ -724,9 +757,9 @@ export class ToolHandler {
       const budget = getExploreBudget(stats.fileCount);
 
       // Tiny-repo tool gating: on projects under TINY_REPO_FILE_THRESHOLD
-      // files, only expose the 5 core tools (search, context, node,
-      // explore, trace). The 5 omitted tools (callers, callees, impact,
-      // status, files) reduce to one grep at this scale.
+      // files, expose only the core structural tools plus compact text search.
+      // The omitted tools (callers, callees, impact, status, files) reduce to
+      // one targeted query at this scale.
       //
       // n=2 audits ruled out cutting below 5 tools:
       // - 3-tool gate (search + context + trace): cost regressed on
@@ -736,9 +769,9 @@ export class ToolHandler {
       //   went from -43% WIN to +107% LOSS. With only search, the agent
       //   can't navigate the call graph structurally and reads everything.
       //
-      // 5 is the empirical lower bound. Tools beyond search/context/
-      // node/explore/trace pay overhead that the agent doesn't recoup
-      // on tiny-repo flow questions.
+      // The structural core is the empirical lower bound. Text search stays
+      // visible because it replaces raw grep for exact strings without dumping
+      // whole files into the conversation.
       // ITER4: raise threshold 150 → 500 so single-file frameworks
       // (sinatra at 159, slim_framework around 200) also get the
       // 5-tool surface. The empirical 5-tool floor was set on <150
@@ -748,6 +781,7 @@ export class ToolHandler {
       const TINY_REPO_FILE_THRESHOLD = 500;
       const TINY_REPO_CORE_TOOLS = new Set([
         'codegraph_search',
+        'codegraph_text_search',
         'codegraph_context',
         'codegraph_node',
         'codegraph_explore',
@@ -1078,6 +1112,8 @@ export class ToolHandler {
       switch (toolName) {
         case 'codegraph_search':
           result = await this.handleSearch(args); break;
+        case 'codegraph_text_search':
+          result = await this.handleTextSearch(args); break;
         case 'codegraph_context':
           result = await this.handleContext(args); break;
         case 'codegraph_callers':
@@ -1127,6 +1163,13 @@ export class ToolHandler {
     });
 
     if (results.length === 0) {
+      const textResults = cg.searchText(query, { limit, contextLines: 1 });
+      if (textResults.length > 0) {
+        return this.textResult(this.truncateOutput(
+          `No symbol results found for "${query}". Indexed text matches:\n\n` +
+          this.formatTextSearchResults(query, textResults)
+        ));
+      }
       return this.textResult(`No results found for "${query}"`);
     }
 
@@ -1140,6 +1183,40 @@ export class ToolHandler {
     });
 
     const formatted = this.formatSearchResults(ranked);
+    return this.textResult(this.truncateOutput(formatted));
+  }
+
+  /**
+   * Handle codegraph_text_search
+   */
+  private async handleTextSearch(args: Record<string, unknown>): Promise<ToolResult> {
+    const query = this.validateString(args.query, 'query');
+    if (typeof query !== 'string') return query;
+
+    const cg = this.getCodeGraph(args.projectPath as string | undefined);
+    const rawLimit = Number(args.limit) || 10;
+    const limit = clamp(rawLimit, 1, 50);
+    const rawContextLines = Number(args.contextLines);
+    const contextLines = Number.isFinite(rawContextLines) ? clamp(rawContextLines, 0, 8) : 2;
+    const language = typeof args.language === 'string' && args.language.length > 0
+      ? args.language as Language
+      : undefined;
+    const pathFilter = typeof args.path === 'string' && args.path.length > 0
+      ? args.path
+      : undefined;
+
+    const results = cg.searchText(query, {
+      limit,
+      contextLines,
+      languages: language ? [language] : undefined,
+      pathFilters: pathFilter ? [pathFilter] : undefined,
+    });
+
+    if (results.length === 0) {
+      return this.textResult(`No indexed text results found for "${query}". If the file type was recently added to CodeGraph, run \`codegraph index --force\` once to populate file chunks.`);
+    }
+
+    const formatted = this.formatTextSearchResults(query, results);
     return this.textResult(this.truncateOutput(formatted));
   }
 
@@ -3300,6 +3377,28 @@ export class ToolHandler {
       lines.push(`### ${node.name} (${node.kind})`);
       lines.push(`${node.filePath}${location}`);
       if (node.signature) lines.push(`\`${node.signature}\``);
+      lines.push('');
+    }
+
+    return lines.join('\n');
+  }
+
+  private formatTextSearchResults(query: string, results: TextSearchResult[]): string {
+    const lines: string[] = [
+      `## Text Search Results for "${query}" (${results.length} found)`,
+      '',
+      '> Compact indexed snippets are shown below. Treat them as grep-equivalent evidence for these lines; use codegraph_explore/node for broader source context.',
+      '',
+    ];
+
+    for (const result of results) {
+      const firstLine = result.matchLines[0] ?? result.startLine;
+      lines.push(`### ${result.filePath}:${firstLine}`);
+      lines.push(`\`${result.language}\` chunk ${result.startLine}-${result.endLine} · score ${result.score.toFixed(1)}`);
+      lines.push('');
+      lines.push('```');
+      lines.push(result.snippet);
+      lines.push('```');
       lines.push('');
     }
 

@@ -440,6 +440,7 @@ codegraph index [path]            # Full index (--force to re-index, --quiet for
 codegraph sync [path]             # Incremental update
 codegraph status [path]           # Show statistics
 codegraph query <search>          # Search symbols (--kind, --limit, --json)
+codegraph text <search>           # Search indexed file text (--lang, --filter, --context, --json)
 codegraph files [path]            # Show file structure (--format, --filter, --max-depth, --json)
 codegraph context <task>          # Build context for AI (--format, --max-nodes)
 codegraph callers <symbol>        # Find what calls a function/method (--limit, --json)
@@ -486,6 +487,7 @@ When running as an MCP server, CodeGraph exposes these tools to Claude Code:
 | Tool | Purpose |
 |------|---------|
 | `codegraph_search` | Find symbols by name across the codebase |
+| `codegraph_text_search` | Find exact strings, flags, config keys, comments, docs, and script options in compact indexed snippets |
 | `codegraph_context` | Build relevant code context for a task |
 | `codegraph_trace` | Trace the call path between two symbols ("how does X reach Y") in one call — each hop with its body inline, following dynamic-dispatch hops (callbacks, React re-render, interface→impl) that grep can't |
 | `codegraph_callers` | Find what calls a function |
@@ -511,6 +513,7 @@ await cg.indexAll({
 });
 
 const results = cg.searchNodes('UserService');
+const textMatches = cg.searchText('FEATURE_FLAG');
 const callers = cg.getCallers(results[0].node.id);
 const context = await cg.buildContext('fix login bug', { maxNodes: 20, includeCode: true, format: 'markdown' });
 const impact = cg.getImpactRadius(results[0].node.id, 2);
@@ -598,6 +601,7 @@ is written):
 | QML | `.qml` | Lightweight support (components, ids, properties, signals, functions, handlers, imports) |
 | PowerShell | `.ps1`, `.psm1`, `.psd1` | Lightweight support (functions, classes, enums, variables, module/dot-source imports) |
 | Protocol Buffers | `.proto` | Lightweight support (packages, imports, messages, enums, services, RPC methods) |
+| Markdown | `.md`, `.mdx` | File/text-search support (docs and prose snippets) |
 | Pascal / Delphi | `.pas`, `.dpr`, `.dpk`, `.lpr` | Full support (classes, records, interfaces, enums, DFM/FMX form files) |
 | Lua | `.lua` | Full support (functions, methods with receivers, local variables, `require` imports, call edges) |
 | Luau | `.luau` | Full support (everything in Lua, plus `type`/`export type` aliases, typed signatures, and Roblox instance-path `require`) |

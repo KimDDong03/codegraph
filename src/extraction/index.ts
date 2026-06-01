@@ -1316,6 +1316,7 @@ export class ExtractionOrchestrator {
       errors: result.errors.length > 0 ? result.errors : undefined,
     };
     this.queries.upsertFile(fileRecord);
+    this.queries.upsertFileChunks(filePath, language, content);
   }
 
   /**

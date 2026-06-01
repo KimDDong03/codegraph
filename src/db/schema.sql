@@ -66,6 +66,20 @@ CREATE TABLE IF NOT EXISTS files (
     errors TEXT -- JSON array
 );
 
+-- File chunks: compact full-text source/documentation search.
+-- This complements the symbol graph: chunks let agents answer exact string,
+-- config, doc, and script searches without dumping raw rg output into context.
+CREATE TABLE IF NOT EXISTS file_chunks (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    path TEXT NOT NULL,
+    language TEXT NOT NULL,
+    start_line INTEGER NOT NULL,
+    end_line INTEGER NOT NULL,
+    text TEXT NOT NULL,
+    updated_at INTEGER NOT NULL,
+    FOREIGN KEY (path) REFERENCES files(path) ON DELETE CASCADE
+);
+
 -- Unresolved References: References that need resolution after full indexing
 CREATE TABLE IF NOT EXISTS unresolved_refs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -135,6 +149,36 @@ CREATE INDEX IF NOT EXISTS idx_edges_target_kind ON edges(target, kind);
 -- File indexes
 CREATE INDEX IF NOT EXISTS idx_files_language ON files(language);
 CREATE INDEX IF NOT EXISTS idx_files_modified_at ON files(modified_at);
+
+-- File chunk indexes
+CREATE INDEX IF NOT EXISTS idx_file_chunks_path ON file_chunks(path);
+CREATE INDEX IF NOT EXISTS idx_file_chunks_language ON file_chunks(language);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS file_chunks_fts USING fts5(
+    path,
+    language,
+    text,
+    content='file_chunks',
+    content_rowid='id',
+    tokenize = "unicode61 tokenchars '_-./:$'"
+);
+
+CREATE TRIGGER IF NOT EXISTS file_chunks_ai AFTER INSERT ON file_chunks BEGIN
+    INSERT INTO file_chunks_fts(rowid, path, language, text)
+    VALUES (NEW.id, NEW.path, NEW.language, NEW.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS file_chunks_ad AFTER DELETE ON file_chunks BEGIN
+    INSERT INTO file_chunks_fts(file_chunks_fts, rowid, path, language, text)
+    VALUES ('delete', OLD.id, OLD.path, OLD.language, OLD.text);
+END;
+
+CREATE TRIGGER IF NOT EXISTS file_chunks_au AFTER UPDATE ON file_chunks BEGIN
+    INSERT INTO file_chunks_fts(file_chunks_fts, rowid, path, language, text)
+    VALUES ('delete', OLD.id, OLD.path, OLD.language, OLD.text);
+    INSERT INTO file_chunks_fts(rowid, path, language, text)
+    VALUES (NEW.id, NEW.path, NEW.language, NEW.text);
+END;
 
 -- Unresolved refs indexes
 CREATE INDEX IF NOT EXISTS idx_unresolved_from_node ON unresolved_refs(from_node_id);

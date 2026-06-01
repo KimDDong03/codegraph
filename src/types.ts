@@ -92,6 +92,7 @@ export const LANGUAGES = [
   'twig',
   'xml',
   'properties',
+  'markdown',
   'qml',
   'powershell',
   'protobuf',
@@ -377,6 +378,52 @@ export interface SearchResult {
 
   /** Matched text snippets for highlighting */
   highlights?: string[];
+}
+
+/**
+ * Options for full-text source search over indexed file chunks.
+ */
+export interface TextSearchOptions {
+  /** Languages to include */
+  languages?: Language[];
+
+  /** File path substrings to include */
+  pathFilters?: string[];
+
+  /** Maximum results to return */
+  limit?: number;
+
+  /** Number of surrounding lines to include around each match */
+  contextLines?: number;
+
+  /** Whether matching is case-sensitive for snippet line selection */
+  caseSensitive?: boolean;
+}
+
+/**
+ * A full-text match from indexed file content.
+ */
+export interface TextSearchResult {
+  /** File path relative to project root */
+  filePath: string;
+
+  /** Detected language */
+  language: Language;
+
+  /** Matched chunk start line */
+  startLine: number;
+
+  /** Matched chunk end line */
+  endLine: number;
+
+  /** Compact line-numbered snippet */
+  snippet: string;
+
+  /** Line numbers inside the file that directly matched the query */
+  matchLines: number[];
+
+  /** Relevance score */
+  score: number;
 }
 
 // =============================================================================

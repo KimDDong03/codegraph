@@ -14,6 +14,7 @@
  *   codegraph sync [path]        Sync changes since last index
  *   codegraph status [path]      Show index status
  *   codegraph query <search>     Search for symbols
+ *   codegraph text <search>      Search indexed file text with compact snippets
  *   codegraph files [options]    Show project file structure
  *   codegraph context <task>     Build context for a task
  *   codegraph callers <symbol>   Find what calls a function/method
@@ -867,6 +868,62 @@ program
   });
 
 /**
+ * codegraph text <search>
+ */
+program
+  .command('text <search>')
+  .description('Search indexed file text with compact snippets')
+  .option('-p, --path <path>', 'Project path')
+  .option('-l, --limit <number>', 'Maximum results', '10')
+  .option('--lang <language>', 'Filter by language')
+  .option('--filter <path>', 'Filter to files whose path contains this text')
+  .option('-C, --context <number>', 'Context lines around matches', '2')
+  .option('-j, --json', 'Output as JSON')
+  .action(async (search: string, options: { path?: string; limit?: string; lang?: string; filter?: string; context?: string; json?: boolean }) => {
+    const projectPath = resolveProjectPath(options.path);
+
+    try {
+      if (!isInitialized(projectPath)) {
+        error(`CodeGraph not initialized in ${projectPath}`);
+        process.exit(1);
+      }
+
+      const { default: CodeGraph } = await loadCodeGraph();
+      const cg = await CodeGraph.open(projectPath);
+
+      const limit = parseInt(options.limit || '10', 10);
+      const contextLines = parseInt(options.context || '2', 10);
+      const results = cg.searchText(search, {
+        limit,
+        contextLines,
+        languages: options.lang ? [options.lang as any] : undefined,
+        pathFilters: options.filter ? [options.filter] : undefined,
+      });
+
+      if (options.json) {
+        console.log(JSON.stringify(results, null, 2));
+      } else if (results.length === 0) {
+        info(`No text results found for "${search}"`);
+      } else {
+        console.log(chalk.bold(`\nText Results for "${search}":\n`));
+        for (const result of results) {
+          const firstLine = result.matchLines[0] ?? result.startLine;
+          const score = chalk.dim(`(${result.score.toFixed(1)})`);
+          console.log(chalk.cyan(`${result.filePath}:${firstLine}`) + ' ' + score);
+          console.log(chalk.dim(`  ${result.language}, chunk ${result.startLine}-${result.endLine}`));
+          console.log(result.snippet);
+          console.log();
+        }
+      }
+
+      cg.destroy();
+    } catch (err) {
+      error(`Text search failed: ${err instanceof Error ? err.message : String(err)}`);
+      process.exit(1);
+    }
+  });
+
+/**
  * codegraph files [path]
  */
 program
@@ -1162,6 +1219,7 @@ program
 `));
         console.error('Available tools:');
         console.error(chalk.cyan('  codegraph_search') + '    - Search for code symbols');
+        console.error(chalk.cyan('  codegraph_text_search') + ' - Search indexed file text');
         console.error(chalk.cyan('  codegraph_context') + '   - Build context for a task');
         console.error(chalk.cyan('  codegraph_callers') + '   - Find callers of a symbol');
         console.error(chalk.cyan('  codegraph_callees') + '   - Find what a symbol calls');

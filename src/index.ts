@@ -15,6 +15,8 @@ import {
   TraversalOptions,
   SearchOptions,
   SearchResult,
+  TextSearchOptions,
+  TextSearchResult,
   Context,
   GraphStats,
   TaskInput,
@@ -681,6 +683,17 @@ export class CodeGraph {
    */
   searchNodes(query: string, options?: SearchOptions): SearchResult[] {
     return this.queries.searchNodes(query, options);
+  }
+
+  /**
+   * Search indexed file content and return compact line snippets.
+   *
+   * This complements symbol search: use it for exact strings, flags, config
+   * keys, docs, comments, and script options where raw grep would otherwise
+   * dump too much text into an agent conversation.
+   */
+  searchText(query: string, options?: TextSearchOptions): TextSearchResult[] {
+    return this.queries.searchText(query, options);
   }
 
   /**

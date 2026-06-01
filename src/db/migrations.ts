@@ -9,7 +9,7 @@ import { SqliteDatabase } from './sqlite-adapter';
 /**
  * Current schema version
  */
-export const CURRENT_SCHEMA_VERSION = 4;
+export const CURRENT_SCHEMA_VERSION = 5;
 
 /**
  * Migration definition
@@ -62,6 +62,48 @@ const migrations: Migration[] = [
       db.exec(`
         DROP INDEX IF EXISTS idx_edges_source;
         DROP INDEX IF EXISTS idx_edges_target;
+      `);
+    },
+  },
+  {
+    version: 5,
+    description: 'Add file chunk FTS for compact source and documentation text search',
+    up: (db) => {
+      db.exec(`
+        CREATE TABLE IF NOT EXISTS file_chunks (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          path TEXT NOT NULL,
+          language TEXT NOT NULL,
+          start_line INTEGER NOT NULL,
+          end_line INTEGER NOT NULL,
+          text TEXT NOT NULL,
+          updated_at INTEGER NOT NULL,
+          FOREIGN KEY (path) REFERENCES files(path) ON DELETE CASCADE
+        );
+        CREATE INDEX IF NOT EXISTS idx_file_chunks_path ON file_chunks(path);
+        CREATE INDEX IF NOT EXISTS idx_file_chunks_language ON file_chunks(language);
+        CREATE VIRTUAL TABLE IF NOT EXISTS file_chunks_fts USING fts5(
+          path,
+          language,
+          text,
+          content='file_chunks',
+          content_rowid='id',
+          tokenize = "unicode61 tokenchars '_-./:$'"
+        );
+        CREATE TRIGGER IF NOT EXISTS file_chunks_ai AFTER INSERT ON file_chunks BEGIN
+          INSERT INTO file_chunks_fts(rowid, path, language, text)
+          VALUES (NEW.id, NEW.path, NEW.language, NEW.text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS file_chunks_ad AFTER DELETE ON file_chunks BEGIN
+          INSERT INTO file_chunks_fts(file_chunks_fts, rowid, path, language, text)
+          VALUES ('delete', OLD.id, OLD.path, OLD.language, OLD.text);
+        END;
+        CREATE TRIGGER IF NOT EXISTS file_chunks_au AFTER UPDATE ON file_chunks BEGIN
+          INSERT INTO file_chunks_fts(file_chunks_fts, rowid, path, language, text)
+          VALUES ('delete', OLD.id, OLD.path, OLD.language, OLD.text);
+          INSERT INTO file_chunks_fts(rowid, path, language, text)
+          VALUES (NEW.id, NEW.path, NEW.language, NEW.text);
+        END;
       `);
     },
   },
